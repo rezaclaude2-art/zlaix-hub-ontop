@@ -64,6 +64,23 @@ local State = {
     SkillAimbot = true,
     AimLockedPlayer = nil :: Player?,
 
+    -- Auto Bounty Loop
+    AutoBounty = false,
+    BountyTarget = nil :: Player?,
+    BountyUseFruit = true,
+    BountyUseSword = true,
+    BountyUseGun = true,
+    BountyUseMelee = true,
+    BountyNoDamageTimeout = 6,
+    BountyMaxFightTime = 35,
+    BountySkipCooldown = 90,
+    BountyAutoHop = false,
+    BountyKills = 0,
+    BountySkipped = {} :: { [number]: number },
+    BountySkipFlag = false,
+    BountyCastingSkill = false,
+    BountyStatusText = "Idle",
+
     -- Tracer (Enemy Body <-> Our Body)
     TracerEnabled = true,
     TracerMode = "3D Beam + 2D Line", -- "3D Beam + 2D Line", "3D Body Beam Only", "2D Drawing Line Only"
@@ -226,9 +243,23 @@ local function IsTargetValid(p: Player): (boolean, Model?, Humanoid?, BasePart?)
     return true, char, hum, hrp
 end
 
+local function IsBountyCandidate(p: Player): boolean
+    local ok, _, _, hrp = IsTargetValid(p)
+    if not ok or not hrp then return false end
+    if hrp.Position.Y > 15000 or hrp.Position.Y < -500 then return false end
+    local skipUntil = State.BountySkipped[p.UserId]
+    if skipUntil and os.clock() < skipUntil then return false end
+    return true
+end
+
 local function ResolveAimTarget(): Player?
     local _, _, myHRP = GetChar()
     if not myHRP then return nil end
+
+    if State.AutoBounty and State.BountyTarget then
+        local ok = IsTargetValid(State.BountyTarget)
+        if ok then return State.BountyTarget end
+    end
 
     if State.TargetMode == "Selected Player" and State.SelectedPlayerName ~= "None" then
         local chosen = Players:FindFirstChild(State.SelectedPlayerName)
@@ -312,6 +343,7 @@ end
 local SyncingUI = false
 local RayAimToggle: any = nil
 local RayAutoTPToggle: any = nil
+local RayAutoBountyToggle: any = nil
 
 local ShortcutGui = Instance.new("ScreenGui")
 ShortcutGui.Name = "ZlaixPvP_ShortcutGui"
@@ -323,7 +355,7 @@ ShortcutGui.Parent = GuiParent
 
 local ShortcutBox = Instance.new("Frame")
 ShortcutBox.Name = "ShortcutBox"
-ShortcutBox.Size = UDim2.new(0, 232, 0, 86)
+ShortcutBox.Size = UDim2.new(0, 232, 0, 128)
 ShortcutBox.Position = UDim2.new(1, -248, 0, 84)
 ShortcutBox.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 ShortcutBox.BorderSizePixel = 0
@@ -398,10 +430,10 @@ do
     end))
 end
 
-local function MakeGrayShortcutButton(titleText: string, posXScale: number, posXOffset: number): (TextButton, (boolean) -> ())
+local function MakeGrayShortcutButton(titleText: string, posXScale: number, posXOffset: number, posYOffset: number?, widthScale: number?, widthOffset: number?, heightPx: number?): (TextButton, (boolean) -> ())
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0.5, -13, 0, 42)
-    btn.Position = UDim2.new(posXScale, posXOffset, 0, 34)
+    btn.Size = UDim2.new(widthScale or 0.5, widthOffset or -13, 0, heightPx or 42)
+    btn.Position = UDim2.new(posXScale, posXOffset, 0, posYOffset or 34)
     btn.BackgroundColor3 = Color3.fromRGB(78, 82, 92) -- Gray button
     btn.BorderSizePixel = 0
     btn.Text = ""
@@ -428,7 +460,7 @@ local function MakeGrayShortcutButton(titleText: string, posXScale: number, posX
     lbl.Position = UDim2.new(0, 21, 0, 0)
     lbl.BackgroundTransparency = 1
     lbl.Font = Enum.Font.GothamBold
-    lbl.Text = titleText .. "\nOFF"
+    lbl.Text = if (heightPx or 42) <= 34 then (titleText .. ": OFF") else (titleText .. "\nOFF")
     lbl.TextSize = 11
     lbl.TextColor3 = Color3.fromRGB(235, 238, 244)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -438,7 +470,7 @@ local function MakeGrayShortcutButton(titleText: string, posXScale: number, posX
         local bgCol = isOn and Color3.fromRGB(108, 114, 128) or Color3.fromRGB(72, 76, 86)
         local stCol = isOn and Color3.fromRGB(110, 235, 155) or Color3.fromRGB(110, 115, 128)
         local dotCol = isOn and Color3.fromRGB(85, 240, 145) or Color3.fromRGB(145, 150, 162)
-        lbl.Text = titleText .. "\n" .. (isOn and "ON" or "OFF")
+        lbl.Text = if (heightPx or 42) <= 34 then (titleText .. ": " .. (isOn and "ON" or "OFF")) else (titleText .. "\n" .. (isOn and "ON" or "OFF"))
         TweenService:Create(btn, TweenInfo.new(0.16), { BackgroundColor3 = bgCol }):Play()
         TweenService:Create(stroke, TweenInfo.new(0.16), { Color = stCol }):Play()
         TweenService:Create(dot, TweenInfo.new(0.16), { BackgroundColor3 = dotCol }):Play()
@@ -446,8 +478,9 @@ local function MakeGrayShortcutButton(titleText: string, posXScale: number, posX
     return btn, applyVisual
 end
 
-local AimBtn, UpdateAimBtnVisual = MakeGrayShortcutButton("Aim Lock", 0, 9)
-local AutoTPBtn, UpdateAutoTPBtnVisual = MakeGrayShortcutButton("Auto TP", 0.5, 4)
+local AimBtn, UpdateAimBtnVisual = MakeGrayShortcutButton("Aim Lock", 0, 9, 34, 0.5, -13, 42)
+local AutoTPBtn, UpdateAutoTPBtnVisual = MakeGrayShortcutButton("Auto TP", 0.5, 4, 34, 0.5, -13, 42)
+local AutoBountyBtn, UpdateAutoBountyBtnVisual = MakeGrayShortcutButton("Auto Bounty", 0, 9, 82, 1, -18, 34)
 
 local function SetAimLockState(enabled: boolean, fromRayfield: boolean?)
     State.AimLock = enabled
@@ -464,13 +497,30 @@ end
 
 local function SetAutoTPState(enabled: boolean, fromRayfield: boolean?)
     State.AutoTP = enabled
-    if not enabled then
+    if not enabled and not State.AutoBounty then
         SetHoverLock(false)
     end
     UpdateAutoTPBtnVisual(enabled)
     if not fromRayfield and RayAutoTPToggle and not SyncingUI then
         SyncingUI = true
         pcall(function() RayAutoTPToggle:Set(enabled) end)
+        SyncingUI = false
+    end
+end
+
+local function SetAutoBountyState(enabled: boolean, fromRayfield: boolean?)
+    State.AutoBounty = enabled
+    if not enabled then
+        State.BountyTarget = nil
+        State.BountyStatusText = "Idle"
+        if not State.AutoTP then SetHoverLock(false) end
+    else
+        State.BountyStatusText = "Scanning targets..."
+    end
+    UpdateAutoBountyBtnVisual(enabled)
+    if not fromRayfield and RayAutoBountyToggle and not SyncingUI then
+        SyncingUI = true
+        pcall(function() RayAutoBountyToggle:Set(enabled) end)
         SyncingUI = false
     end
 end
@@ -483,11 +533,84 @@ AutoTPBtn.MouseButton1Click:Connect(function()
     SetAutoTPState(not State.AutoTP, false)
 end)
 
+AutoBountyBtn.MouseButton1Click:Connect(function()
+    SetAutoBountyState(not State.AutoBounty, false)
+end)
+
 --==============================================================================
 -- RAYFIELD TABS & ALL PVP FEATURES
 --==============================================================================
 -- TAB 1: AIM & AUTO TP
 local AimTab = Window:CreateTab("Aim & Auto TP", "crosshair")
+AimTab:CreateSection("Auto Bounty (Loop Hunt + Auto Skip)")
+
+RayAutoBountyToggle = AimTab:CreateToggle({
+    Name = "Auto Bounty (AimLock + Tween Behind + Skills + Loop)",
+    CurrentValue = State.AutoBounty,
+    Flag = "PvPAutoBounty",
+    Callback = function(v: boolean)
+        if SyncingUI then return end
+        SyncingUI = true
+        SetAutoBountyState(v, true)
+        SyncingUI = false
+    end,
+})
+
+AimTab:CreateButton({
+    Name = "Skip Current Bounty Target Now",
+    Callback = function()
+        if State.BountyTarget then
+            State.BountySkipFlag = true
+            Rayfield:Notify({ Title = "Auto Bounty", Content = "Skipping " .. State.BountyTarget.DisplayName .. "...", Duration = 2 })
+        end
+    end,
+})
+
+AimTab:CreateButton({
+    Name = "Clear Skipped Players List",
+    Callback = function()
+        table.clear(State.BountySkipped)
+        Rayfield:Notify({ Title = "Auto Bounty", Content = "Cleared skipped players list.", Duration = 2 })
+    end,
+})
+
+AimTab:CreateToggle({ Name = "Auto Bounty: Use Fruit Skills", CurrentValue = State.BountyUseFruit, Flag = "PvPBountyFruit", Callback = function(v: boolean) State.BountyUseFruit = v end })
+AimTab:CreateToggle({ Name = "Auto Bounty: Use Gun Skills", CurrentValue = State.BountyUseGun, Flag = "PvPBountyGun", Callback = function(v: boolean) State.BountyUseGun = v end })
+AimTab:CreateToggle({ Name = "Auto Bounty: Use Sword Skills", CurrentValue = State.BountyUseSword, Flag = "PvPBountySword", Callback = function(v: boolean) State.BountyUseSword = v end })
+AimTab:CreateToggle({ Name = "Auto Bounty: Use Melee Skills", CurrentValue = State.BountyUseMelee, Flag = "PvPBountyMelee", Callback = function(v: boolean) State.BountyUseMelee = v end })
+
+AimTab:CreateSlider({
+    Name = "Skip If No Damage After (PvP Off / Immune)",
+    Range = { 3, 20 },
+    Increment = 1,
+    Suffix = " sec",
+    CurrentValue = State.BountyNoDamageTimeout,
+    Flag = "PvPBountyNoDmg",
+    Callback = function(v: number) State.BountyNoDamageTimeout = v end,
+})
+
+AimTab:CreateSlider({
+    Name = "Max Fight Time Per Target",
+    Range = { 15, 120 },
+    Increment = 5,
+    Suffix = " sec",
+    CurrentValue = State.BountyMaxFightTime,
+    Flag = "PvPBountyMaxTime",
+    Callback = function(v: number) State.BountyMaxFightTime = v end,
+})
+
+AimTab:CreateToggle({
+    Name = "Auto Server Hop When All Skipped",
+    CurrentValue = State.BountyAutoHop,
+    Flag = "PvPBountyHop",
+    Callback = function(v: boolean) State.BountyAutoHop = v end,
+})
+
+local BountyStatusParagraph = AimTab:CreateParagraph({
+    Title = "Auto Bounty Status",
+    Content = "Status: Idle | Kills: 0 | Skipped: 0",
+})
+
 AimTab:CreateSection("Aim Lock & Auto TP Behind Target")
 
 RayAimToggle = AimTab:CreateToggle({
@@ -1394,7 +1517,8 @@ do
         local myBody = GetBodyPart(char)
 
         -- 1. Aim Lock Target Resolution, Skill MousePos Aimbot & Body-to-Body Tracer
-        if State.AimLock then
+        local aimActive = State.AimLock or State.AutoBounty
+        if aimActive then
             local target = ResolveAimTarget()
             State.AimLockedPlayer = target
             if target and not IsSelfPlayer(target) and target.Character and target.Character ~= char then
@@ -1556,7 +1680,7 @@ do
         if not State.Running then return end
         local _, myHum = GetChar()
         local target = State.AimLockedPlayer
-        if State.AimLock and target and not IsSelfPlayer(target) and target.Character and target.Character ~= LocalPlayer.Character then
+        if (State.AimLock or State.AutoBounty) and target and not IsSelfPlayer(target) and target.Character and target.Character ~= LocalPlayer.Character then
             local tHum = target.Character:FindFirstChildOfClass("Humanoid")
             local tAim = (target.Character:FindFirstChild("Head") or target.Character:FindFirstChild("UpperTorso") or target.Character:FindFirstChild("HumanoidRootPart")) :: BasePart?
             if tHum and tHum.Health > 0 and tAim then
@@ -1587,8 +1711,8 @@ do
         if not State.Running then return end
 
         -- Auto TP (Tween smoothly to behind aim-locked player)
-        if State.AutoTP then
-            local target = State.AimLockedPlayer or (State.AimLock and ResolveAimTarget()) or nil
+        if State.AutoTP or State.AutoBounty then
+            local target = State.AimLockedPlayer or ResolveAimTarget()
             local _, myHum, myHRP = GetChar()
             if target and target.Character and myHRP and myHum and myHum.Health > 0 then
                 local tHum = target.Character:FindFirstChildOfClass("Humanoid")
@@ -1610,13 +1734,15 @@ do
         end
 
         -- Lightspeed Kill Aura
-        if State.KillAuraPlayers or State.KillAuraIncludeMobs then
+        if State.KillAuraPlayers or State.KillAuraIncludeMobs or (State.AutoBounty and State.BountyTarget ~= nil) then
             SuppressM1Animations()
-            EquipCategory(State.KillAuraWeapon)
+            if not State.BountyCastingSkill then
+                EquipCategory(State.KillAuraWeapon)
+            end
             local now = os.clock()
             if State.KillAuraPlayerDelay <= 0 or (now - lastPlayerKillTick >= State.KillAuraPlayerDelay) then
                 lastPlayerKillTick = now
-                FastPvPKillAura(State.KillAuraRadius, State.KillAuraPlayers, State.KillAuraIncludeMobs)
+                FastPvPKillAura(State.KillAuraRadius, State.KillAuraPlayers or State.AutoBounty, State.KillAuraIncludeMobs)
             end
         end
     end))
@@ -1637,7 +1763,7 @@ AddConn(RunService.Stepped:Connect(function()
     local char, hum, hrp = GetChar()
     if not char or not hum then return end
 
-    if State.Noclip or State.AutoTP then
+    if State.Noclip or State.AutoTP or State.AutoBounty then
         for _, part in ipairs(char:GetDescendants()) do
             if part:IsA("BasePart") then part.CanCollide = false end
         end
@@ -1765,10 +1891,226 @@ task.spawn(function()
     end
 end)
 
+local function CountSkippedBounty(): number
+    local now = os.clock()
+    local c = 0
+    for uid, exp in pairs(State.BountySkipped) do
+        if now < exp then
+            c += 1
+        else
+            State.BountySkipped[uid] = nil
+        end
+    end
+    return c
+end
+
+local function UpdateBountyUI(statusText: string)
+    State.BountyStatusText = statusText
+    pcall(function()
+        BountyStatusParagraph:Set({
+            Title = "Auto Bounty | Kills: " .. tostring(State.BountyKills) .. " | Skipped: " .. tostring(CountSkippedBounty()),
+            Content = statusText,
+        })
+    end)
+end
+
+local function PickNextBountyTarget(): Player?
+    local _, _, myHRP = GetChar()
+    if not myHRP then return nil end
+
+    local best: Player? = nil
+    local bestDist = math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if IsBountyCandidate(p) and p.Character then
+            local pHRP = p.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+            if pHRP then
+                local d = (pHRP.Position - myHRP.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = p
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Auto Bounty Loop: Aim Lock -> Tween Behind -> Skills (Fruit, Gun, Sword, Melee) -> Kill -> Next Player (Auto Skip Unkillable)
+task.spawn(function()
+    while State.Running do
+        if State.AutoBounty then
+            local target = PickNextBountyTarget()
+            if not target then
+                -- If all valid players are in skipped list, clear or hop server
+                local hasAnyValid = false
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if IsTargetValid(p) then hasAnyValid = true; break end
+                end
+                if hasAnyValid then
+                    if State.BountyAutoHop then
+                        UpdateBountyUI("All targets skipped — hopping server...")
+                        pcall(function()
+                            local ok, data = pcall(function()
+                                return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Desc&limit=50"))
+                            end)
+                            if ok and data and data.data then
+                                for _, srv in ipairs(data.data) do
+                                    if srv.playing < srv.maxPlayers and srv.playing >= 4 and srv.id ~= game.JobId then
+                                        TeleportService:TeleportToPlaceInstance(game.PlaceId, srv.id, LocalPlayer)
+                                        return
+                                    end
+                                end
+                            end
+                        end)
+                        task.wait(3)
+                    else
+                        table.clear(State.BountySkipped)
+                        UpdateBountyUI("Reset skip list, rescanning...")
+                        task.wait(1)
+                    end
+                else
+                    State.BountyTarget = nil
+                    UpdateBountyUI("No killable targets in server (SafeZone / dead). Waiting...")
+                    task.wait(1.5)
+                end
+            else
+                State.BountyTarget = target
+                State.AimLockedPlayer = target
+                State.BountySkipFlag = false
+
+                local fightStart = os.clock()
+                local lastDamageAt = 0
+                local lowestHP = math.huge
+                local inStrikeRange = false
+                local skippedReason: string? = nil
+
+                local tChar0 = target.Character
+                local tHum0 = tChar0 and tChar0:FindFirstChildOfClass("Humanoid")
+                if tHum0 then lowestHP = tHum0.Health end
+
+                while State.Running and State.AutoBounty do
+                    local okValid, tChar, tHum, tHRP = IsTargetValid(target)
+                    local myChar, myHum, myHRP = GetChar()
+                    if not myChar or not myHum or myHum.Health <= 0 or not myHRP then
+                        task.wait(0.5)
+                        break
+                    end
+
+                    if not okValid or not tChar or not tHum or not tHRP then
+                        if tHum and tHum.Health <= 0 then
+                            State.BountyKills += 1
+                            UpdateBountyUI("Killed " .. target.DisplayName .. "! Finding next target...")
+                            pcall(function()
+                                Rayfield:Notify({ Title = "Auto Bounty Kill!", Content = target.DisplayName .. " eliminated! Total: " .. tostring(State.BountyKills), Duration = 3 })
+                            end)
+                        else
+                            skippedReason = "Entered SafeZone / Protected / Left"
+                        end
+                        break
+                    end
+
+                    if State.BountySkipFlag then
+                        State.BountySkipFlag = false
+                        skippedReason = "Manual Skip"
+                        break
+                    end
+
+                    if tHRP.Position.Y > 15000 or tHRP.Position.Y < -500 then
+                        skippedReason = "Out of bounds"
+                        break
+                    end
+
+                    if (os.clock() - fightStart) >= State.BountyMaxFightTime then
+                        skippedReason = "Max fight time reached"
+                        break
+                    end
+
+                    local dist = (tHRP.Position - myHRP.Position).Magnitude
+                    if dist <= 32 then
+                        if not inStrikeRange then
+                            inStrikeRange = true
+                            lastDamageAt = os.clock()
+                            lowestHP = tHum.Health
+                        end
+                        if tHum.Health < (lowestHP - 1) then
+                            lowestHP = tHum.Health
+                            lastDamageAt = os.clock()
+                        end
+                        if (os.clock() - lastDamageAt) >= State.BountyNoDamageTimeout then
+                            skippedReason = "Unkillable / PvP Off (No damage for " .. tostring(State.BountyNoDamageTimeout) .. "s)"
+                            break
+                        end
+
+                        UpdateBountyUI(string.format("Attacking %s | HP: %s / %s | %.0fs", target.DisplayName, FormatNum(tHum.Health), FormatNum(tHum.MaxHealth), os.clock() - fightStart))
+
+                        -- Rotate Skills: Fruit -> Gun -> Sword -> Melee
+                        local bountyCats = {}
+                        if State.BountyUseFruit then table.insert(bountyCats, "Fruit") end
+                        if State.BountyUseGun then table.insert(bountyCats, "Gun") end
+                        if State.BountyUseSword then table.insert(bountyCats, "Sword") end
+                        if State.BountyUseMelee then table.insert(bountyCats, "Melee") end
+
+                        State.BountyCastingSkill = true
+                        for _, cat in ipairs(bountyCats) do
+                            if not State.Running or not State.AutoBounty or State.BountySkipFlag then break end
+                            local okNow, _, humNow, hrpNow = IsTargetValid(target)
+                            if not okNow or not humNow or humNow.Health <= 0 or not hrpNow then break end
+                            if humNow.Health < (lowestHP - 1) then
+                                lowestHP = humNow.Health
+                                lastDamageAt = os.clock()
+                            elseif inStrikeRange and (os.clock() - lastDamageAt) >= State.BountyNoDamageTimeout then
+                                break
+                            end
+
+                            EquipCategory(cat)
+                            task.wait(0.05)
+                            local curChar = LocalPlayer.Character
+                            local heldTool = curChar and curChar:FindFirstChildOfClass("Tool")
+                            if heldTool then
+                                local mp = heldTool:FindFirstChild("MousePos")
+                                if mp and mp:IsA("Vector3Value") then mp.Value = hrpNow.Position end
+                            end
+                            for _, kc in ipairs({ Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F }) do
+                                if not State.Running or not State.AutoBounty or humNow.Health <= 0 then break end
+                                PressKey(kc)
+                                task.wait(0.04)
+                            end
+                            task.wait(0.08)
+                        end
+                        State.BountyCastingSkill = false
+                    else
+                        inStrikeRange = false
+                        UpdateBountyUI(string.format("Tweening behind %s [%dm]", target.DisplayName, math.floor(dist)))
+                        task.wait(0.12)
+                    end
+                end
+
+                State.BountyCastingSkill = false
+                if skippedReason and State.AutoBounty then
+                    State.BountySkipped[target.UserId] = os.clock() + State.BountySkipCooldown
+                    UpdateBountyUI("Skipped " .. target.DisplayName .. " (" .. skippedReason .. ")")
+                    pcall(function()
+                        Rayfield:Notify({ Title = "Auto Bounty Skip", Content = target.DisplayName .. " -> " .. skippedReason, Duration = 2.5 })
+                    end)
+                end
+                State.BountyTarget = nil
+                task.wait(0.2)
+            end
+        else
+            State.BountyTarget = nil
+            State.BountyCastingSkill = false
+            task.wait(0.3)
+        end
+    end
+end)
+
 local function Cleanup()
     State.Running = false
     State.AimLock = false
     State.AutoTP = false
+    State.AutoBounty = false
+    State.BountyTarget = nil
+    State.BountyCastingSkill = false
     State.KillAuraPlayers = false
     State.KillAuraIncludeMobs = false
     pcall(function() RunService:UnbindFromRenderStep("ZlaixPvP_CameraAimLock") end)
