@@ -71,15 +71,18 @@ local State = {
     BountyUseSword = true,
     BountyUseGun = true,
     BountyUseMelee = true,
-    BountyNoDamageTimeout = 6,
-    BountyMaxFightTime = 35,
+    BountyNoDamageTimeout = 8,
+    BountyMaxFightTime = 60,
     BountySkipCooldown = 90,
     BountyAutoHop = false,
     BountyKills = 0,
     BountySkipped = {} :: { [number]: number },
     BountySkipFlag = false,
     BountyCastingSkill = false,
+    BountyUseKillAuraNow = false,
+    ManualMode1KillAura = false,
     BountyStatusText = "Idle",
+    CombatKillMode = "1. Kill Aura -> 50% HP Baru Skills (Melee, Sword, Gun, Fruit)",
 
     -- Tracer (Enemy Body <-> Our Body)
     TracerEnabled = true,
@@ -272,6 +275,14 @@ local function ResolveAimTarget(): Player?
         return nil
     end
 
+    -- Sticky Lock: NEVER switch away from current valid locked player until they die / SafeZone / manual switch
+    if State.AimLockedPlayer then
+        local okLocked, _, _, lockedHRP = IsTargetValid(State.AimLockedPlayer)
+        if okLocked and lockedHRP and (lockedHRP.Position - myHRP.Position).Magnitude <= State.AimLockMaxDist then
+            return State.AimLockedPlayer
+        end
+    end
+
     local bestPlayer: Player? = nil
     local bestScore = math.huge
     for _, p in ipairs(Players:GetPlayers()) do
@@ -288,6 +299,39 @@ local function ResolveAimTarget(): Player?
         end
     end
     return bestPlayer
+end
+
+local function CycleNextAimTarget(): Player?
+    local _, _, myHRP = GetChar()
+    if not myHRP then return nil end
+    local candidates: { { p: Player, dist: number } } = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local ok, _, _, pHRP = IsTargetValid(p)
+        if ok and pHRP then
+            local d = (pHRP.Position - myHRP.Position).Magnitude
+            if d <= State.AimLockMaxDist then
+                table.insert(candidates, { p = p, dist = d })
+            end
+        end
+    end
+    if #candidates == 0 then
+        State.AimLockedPlayer = nil
+        return nil
+    end
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    local curIdx = 0
+    for i, item in ipairs(candidates) do
+        if item.p == State.AimLockedPlayer then
+            curIdx = i
+            break
+        end
+    end
+    local nextItem = candidates[(curIdx % #candidates) + 1]
+    State.AimLockedPlayer = nextItem.p
+    if not State.AimLock then
+        State.AimLock = true
+    end
+    return nextItem.p
 end
 
 local function GetPlayerEnergy(char: Model): (number, number)
@@ -344,6 +388,9 @@ local SyncingUI = false
 local RayAimToggle: any = nil
 local RayAutoTPToggle: any = nil
 local RayAutoBountyToggle: any = nil
+local RayAutoSkillsToggle: any = nil
+local RayKillModeBountyDD: any = nil
+local RayKillModeSkillsDD: any = nil
 
 local ShortcutGui = Instance.new("ScreenGui")
 ShortcutGui.Name = "ZlaixPvP_ShortcutGui"
@@ -355,7 +402,7 @@ ShortcutGui.Parent = GuiParent
 
 local ShortcutBox = Instance.new("Frame")
 ShortcutBox.Name = "ShortcutBox"
-ShortcutBox.Size = UDim2.new(0, 232, 0, 128)
+ShortcutBox.Size = UDim2.new(0, 232, 0, 158)
 ShortcutBox.Position = UDim2.new(1, -248, 0, 84)
 ShortcutBox.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 ShortcutBox.BorderSizePixel = 0
@@ -478,9 +525,11 @@ local function MakeGrayShortcutButton(titleText: string, posXScale: number, posX
     return btn, applyVisual
 end
 
-local AimBtn, UpdateAimBtnVisual = MakeGrayShortcutButton("Aim Lock", 0, 9, 34, 0.5, -13, 42)
-local AutoTPBtn, UpdateAutoTPBtnVisual = MakeGrayShortcutButton("Auto TP", 0.5, 4, 34, 0.5, -13, 42)
-local AutoBountyBtn, UpdateAutoBountyBtnVisual = MakeGrayShortcutButton("Auto Bounty", 0, 9, 82, 1, -18, 34)
+local AimBtn, UpdateAimBtnVisual = MakeGrayShortcutButton("Aim Lock", 0, 9, 34, 0.5, -13, 38)
+local AutoTPBtn, UpdateAutoTPBtnVisual = MakeGrayShortcutButton("Auto TP", 0.5, 4, 34, 0.5, -13, 38)
+local AutoSkillsBtn, UpdateAutoSkillsBtnVisual = MakeGrayShortcutButton("Auto Skills", 0, 9, 78, 0.5, -13, 36)
+local AutoBountyBtn, UpdateAutoBountyBtnVisual = MakeGrayShortcutButton("Auto Bounty", 0.5, 4, 78, 0.5, -13, 36)
+local SwitchTargetBtn, UpdateSwitchTargetBtnVisual = MakeGrayShortcutButton("Pindah Lock Target", 0, 9, 120, 1, -18, 30)
 
 local function SetAimLockState(enabled: boolean, fromRayfield: boolean?)
     State.AimLock = enabled
@@ -508,10 +557,22 @@ local function SetAutoTPState(enabled: boolean, fromRayfield: boolean?)
     end
 end
 
+local function SetAutoSkillsState(enabled: boolean, fromRayfield: boolean?)
+    State.AutoSkillsEnabled = enabled
+    UpdateAutoSkillsBtnVisual(enabled)
+    if not fromRayfield and RayAutoSkillsToggle and not SyncingUI then
+        SyncingUI = true
+        pcall(function() RayAutoSkillsToggle:Set(enabled) end)
+        SyncingUI = false
+    end
+end
+
 local function SetAutoBountyState(enabled: boolean, fromRayfield: boolean?)
     State.AutoBounty = enabled
     if not enabled then
         State.BountyTarget = nil
+        State.BountyUseKillAuraNow = false
+        State.BountyCastingSkill = false
         State.BountyStatusText = "Idle"
         if not State.AutoTP then SetHoverLock(false) end
     else
@@ -533,8 +594,33 @@ AutoTPBtn.MouseButton1Click:Connect(function()
     SetAutoTPState(not State.AutoTP, false)
 end)
 
+AutoSkillsBtn.MouseButton1Click:Connect(function()
+    SetAutoSkillsState(not State.AutoSkillsEnabled, false)
+end)
+
 AutoBountyBtn.MouseButton1Click:Connect(function()
     SetAutoBountyState(not State.AutoBounty, false)
+end)
+
+SwitchTargetBtn.MouseButton1Click:Connect(function()
+    if State.AutoBounty and State.BountyTarget then
+        State.BountySkipFlag = true
+    else
+        local nxt = CycleNextAimTarget()
+        UpdateAimBtnVisual(State.AimLock)
+        if RayAimToggle and not SyncingUI then
+            SyncingUI = true
+            pcall(function() RayAimToggle:Set(State.AimLock) end)
+            SyncingUI = false
+        end
+        if nxt then
+            Rayfield:Notify({ Title = "Target Switched", Content = "Locked onto " .. nxt.DisplayName, Duration = 2 })
+        else
+            Rayfield:Notify({ Title = "Switch Target", Content = "No other valid player in range.", Duration = 2 })
+        end
+    end
+    UpdateSwitchTargetBtnVisual(true)
+    task.delay(0.18, function() UpdateSwitchTargetBtnVisual(false) end)
 end)
 
 --==============================================================================
@@ -544,8 +630,24 @@ end)
 local AimTab = Window:CreateTab("Aim & Auto TP", "crosshair")
 AimTab:CreateSection("Auto Bounty (Loop Hunt + Auto Skip)")
 
+local KillMode1 = "1. Kill Aura -> 50% HP Baru Skills (Melee, Sword, Gun, Fruit)"
+local KillMode2 = "2. Auto Skills Saja (Fruit, Sword, Gun, Melee)"
+
+local function SetCombatKillMode(mode: string, fromSource: string?)
+    State.CombatKillMode = mode
+    if SyncingUI then return end
+    SyncingUI = true
+    if fromSource ~= "BountyDD" and RayKillModeBountyDD then
+        pcall(function() RayKillModeBountyDD:Set({ mode }) end)
+    end
+    if fromSource ~= "SkillsDD" and RayKillModeSkillsDD then
+        pcall(function() RayKillModeSkillsDD:Set({ mode }) end)
+    end
+    SyncingUI = false
+end
+
 RayAutoBountyToggle = AimTab:CreateToggle({
-    Name = "Auto Bounty (AimLock + Tween Behind + Skills + Loop)",
+    Name = "Auto Bounty (AimLock + Tween Behind + Kill Until Dead)",
     CurrentValue = State.AutoBounty,
     Flag = "PvPAutoBounty",
     Callback = function(v: boolean)
@@ -553,6 +655,18 @@ RayAutoBountyToggle = AimTab:CreateToggle({
         SyncingUI = true
         SetAutoBountyState(v, true)
         SyncingUI = false
+    end,
+})
+
+RayKillModeBountyDD = AimTab:CreateDropdown({
+    Name = "Mode Cara Kill (Auto Bounty & Auto Skills)",
+    Options = { KillMode1, KillMode2 },
+    CurrentOption = { State.CombatKillMode },
+    MultipleOptions = false,
+    Flag = "PvPCombatKillMode",
+    Callback = function(opt: any)
+        local chosen = type(opt) == "table" and opt[1] or tostring(opt)
+        SetCombatKillMode(chosen, "BountyDD")
     end,
 })
 
@@ -913,13 +1027,30 @@ CombatTab:CreateToggle({
 
 -- TAB 3: AUTO SKILLS
 local SkillTab = Window:CreateTab("Auto Skills", "zap")
-SkillTab:CreateSection("Auto PvP Skill Combo")
+SkillTab:CreateSection("Auto PvP Skill Combo (Saat Lock + Auto TP Dekat)")
 
-SkillTab:CreateToggle({
-    Name = "Auto Skills Enabled (When Locked / Nearby)",
+RayAutoSkillsToggle = SkillTab:CreateToggle({
+    Name = "Auto Skills Enabled (When Locked & Close)",
     CurrentValue = State.AutoSkillsEnabled,
     Flag = "PvPAutoSkills",
-    Callback = function(v: boolean) State.AutoSkillsEnabled = v end,
+    Callback = function(v: boolean)
+        if SyncingUI then return end
+        SyncingUI = true
+        SetAutoSkillsState(v, true)
+        SyncingUI = false
+    end,
+})
+
+RayKillModeSkillsDD = SkillTab:CreateDropdown({
+    Name = "Mode Cara Kill (Auto Skills & Auto Bounty)",
+    Options = { KillMode1, KillMode2 },
+    CurrentOption = { State.CombatKillMode },
+    MultipleOptions = false,
+    Flag = "PvPCombatKillModeSkills",
+    Callback = function(opt: any)
+        local chosen = type(opt) == "table" and opt[1] or tostring(opt)
+        SetCombatKillMode(chosen, "SkillsDD")
+    end,
 })
 
 SkillTab:CreateToggle({ Name = "Use Melee Skills", CurrentValue = State.AutoSkillMelee, Flag = "PvPSkillMelee", Callback = function(v: boolean) State.AutoSkillMelee = v end })
@@ -1734,7 +1865,9 @@ do
         end
 
         -- Lightspeed Kill Aura
-        if State.KillAuraPlayers or State.KillAuraIncludeMobs or (State.AutoBounty and State.BountyTarget ~= nil) then
+        local needBountyAura = State.AutoBounty and State.BountyTarget ~= nil and State.BountyUseKillAuraNow
+        local needManualMode1Aura = State.AutoSkillsEnabled and State.ManualMode1KillAura
+        if State.KillAuraPlayers or State.KillAuraIncludeMobs or needBountyAura or needManualMode1Aura then
             SuppressM1Animations()
             if not State.BountyCastingSkill then
                 EquipCategory(State.KillAuraWeapon)
@@ -1742,7 +1875,7 @@ do
             local now = os.clock()
             if State.KillAuraPlayerDelay <= 0 or (now - lastPlayerKillTick >= State.KillAuraPlayerDelay) then
                 lastPlayerKillTick = now
-                FastPvPKillAura(State.KillAuraRadius, State.KillAuraPlayers or State.AutoBounty, State.KillAuraIncludeMobs)
+                FastPvPKillAura(State.KillAuraRadius, State.KillAuraPlayers or needBountyAura or needManualMode1Aura, State.KillAuraIncludeMobs)
             end
         end
     end))
@@ -1854,28 +1987,81 @@ local function PressKey(kc: Enum.KeyCode)
     end)
 end
 
+local function CastSkillSequence(target: Player, cats: { string }, stopCond: () -> boolean)
+    for _, cat in ipairs(cats) do
+        if stopCond() then break end
+        local okNow, _, humNow, hrpNow = IsTargetValid(target)
+        if not okNow or not humNow or humNow.Health <= 0 or not hrpNow then break end
+        EquipCategory(cat)
+        task.wait(0.05)
+        local curChar = LocalPlayer.Character
+        local heldTool = curChar and curChar:FindFirstChildOfClass("Tool")
+        if heldTool then
+            local mp = heldTool:FindFirstChild("MousePos")
+            if mp and mp:IsA("Vector3Value") then mp.Value = hrpNow.Position end
+        end
+        for _, kc in ipairs({ Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F }) do
+            if stopCond() or humNow.Health <= 0 then break end
+            local pressThis = (kc == Enum.KeyCode.Z and State.SkillZ)
+                or (kc == Enum.KeyCode.X and State.SkillX)
+                or (kc == Enum.KeyCode.C and State.SkillC)
+                or (kc == Enum.KeyCode.V and State.SkillV)
+                or (kc == Enum.KeyCode.F and State.SkillF)
+            if pressThis then
+                PressKey(kc)
+                task.wait(0.04)
+            end
+        end
+        task.wait(0.08)
+    end
+end
+
+-- Auto Skills Loop (active when manually Aim Locked + Auto TP close to target)
 task.spawn(function()
     while State.Running do
-        if State.AutoSkillsEnabled then
-            local target = State.AimLockedPlayer or ResolveAimTarget()
-            if target then
-                local cats = {}
-                if State.AutoSkillMelee then table.insert(cats, "Melee") end
-                if State.AutoSkillFruit then table.insert(cats, "Fruit") end
-                if State.AutoSkillSword then table.insert(cats, "Sword") end
-                if State.AutoSkillGun then table.insert(cats, "Gun") end
-                for _, cat in ipairs(cats) do
-                    if not State.AutoSkillsEnabled or not State.Running then break end
-                    EquipCategory(cat)
-                    task.wait(0.06)
-                    if State.SkillZ then PressKey(Enum.KeyCode.Z) end
-                    if State.SkillX then PressKey(Enum.KeyCode.X) end
-                    if State.SkillC then PressKey(Enum.KeyCode.C) end
-                    if State.SkillV then PressKey(Enum.KeyCode.V) end
-                    if State.SkillF then PressKey(Enum.KeyCode.F) end
-                    task.wait(0.18)
+        if State.AutoSkillsEnabled and not State.AutoBounty then
+            local target = State.AimLockedPlayer or (State.AimLock and ResolveAimTarget()) or nil
+            local _, _, myHRP = GetChar()
+            if target and myHRP then
+                local okT, _, tHum, tHRP = IsTargetValid(target)
+                if okT and tHum and tHRP and (tHRP.Position - myHRP.Position).Magnitude <= 35 then
+                    local hpPct = tHum.Health / math.max(tHum.MaxHealth, 1)
+                    if State.CombatKillMode == KillMode1 and hpPct > 0.5 then
+                        -- Mode 1 (> 50% HP): Kill Aura until HP drops to half
+                        State.ManualMode1KillAura = true
+                        State.BountyCastingSkill = false
+                        task.wait(0.1)
+                    else
+                        -- Mode 1 (<= 50% HP): Melee -> Sword -> Gun -> Fruit | Mode 2: Fruit -> Sword -> Gun -> Melee
+                        State.ManualMode1KillAura = false
+                        local cats = {}
+                        if State.CombatKillMode == KillMode1 then
+                            if State.AutoSkillMelee then table.insert(cats, "Melee") end
+                            if State.AutoSkillSword then table.insert(cats, "Sword") end
+                            if State.AutoSkillGun then table.insert(cats, "Gun") end
+                            if State.AutoSkillFruit then table.insert(cats, "Fruit") end
+                        else
+                            if State.AutoSkillFruit then table.insert(cats, "Fruit") end
+                            if State.AutoSkillSword then table.insert(cats, "Sword") end
+                            if State.AutoSkillGun then table.insert(cats, "Gun") end
+                            if State.AutoSkillMelee then table.insert(cats, "Melee") end
+                        end
+                        State.BountyCastingSkill = true
+                        CastSkillSequence(target, cats, function()
+                            return not State.Running or not State.AutoSkillsEnabled or State.AutoBounty
+                        end)
+                        State.BountyCastingSkill = false
+                    end
+                else
+                    State.ManualMode1KillAura = false
+                    task.wait(0.15)
                 end
+            else
+                State.ManualMode1KillAura = false
+                task.wait(0.2)
             end
+        else
+            State.ManualMode1KillAura = false
         end
         if State.AutoAwakening then
             local ce = GetCommE()
@@ -1887,7 +2073,7 @@ task.spawn(function()
             if ce then pcall(function() ce:FireServer("ActivateAbility") end) end
             PressKey(Enum.KeyCode.T)
         end
-        task.wait(0.45)
+        task.wait(0.12)
     end
 end)
 
@@ -1980,23 +2166,26 @@ task.spawn(function()
 
                 local fightStart = os.clock()
                 local lastDamageAt = 0
-                local lowestHP = math.huge
+                local hasDealtDamage = false
+                local prevHP = math.huge
                 local inStrikeRange = false
                 local skippedReason: string? = nil
 
                 local tChar0 = target.Character
                 local tHum0 = tChar0 and tChar0:FindFirstChildOfClass("Humanoid")
-                if tHum0 then lowestHP = tHum0.Health end
+                if tHum0 then prevHP = tHum0.Health end
 
                 while State.Running and State.AutoBounty do
                     local okValid, tChar, tHum, tHRP = IsTargetValid(target)
                     local myChar, myHum, myHRP = GetChar()
                     if not myChar or not myHum or myHum.Health <= 0 or not myHRP then
+                        State.BountyUseKillAuraNow = false
                         task.wait(0.5)
                         break
                     end
 
                     if not okValid or not tChar or not tHum or not tHRP then
+                        State.BountyUseKillAuraNow = false
                         if tHum and tHum.Health <= 0 then
                             State.BountyKills += 1
                             UpdateBountyUI("Killed " .. target.DisplayName .. "! Finding next target...")
@@ -2020,8 +2209,9 @@ task.spawn(function()
                         break
                     end
 
-                    if (os.clock() - fightStart) >= State.BountyMaxFightTime then
-                        skippedReason = "Max fight time reached"
+                    -- Only allow max fight timeout if NO damage has been dealt or stuck excessively long
+                    if (os.clock() - fightStart) >= State.BountyMaxFightTime and not hasDealtDamage then
+                        skippedReason = "Unreachable / Max time reached"
                         break
                     end
 
@@ -2030,61 +2220,65 @@ task.spawn(function()
                         if not inStrikeRange then
                             inStrikeRange = true
                             lastDamageAt = os.clock()
-                            lowestHP = tHum.Health
+                            prevHP = tHum.Health
                         end
-                        if tHum.Health < (lowestHP - 1) then
-                            lowestHP = tHum.Health
+                        if tHum.Health < (prevHP - 0.5) then
+                            hasDealtDamage = true
                             lastDamageAt = os.clock()
                         end
-                        if (os.clock() - lastDamageAt) >= State.BountyNoDamageTimeout then
+                        prevHP = math.min(prevHP, tHum.Health)
+
+                        -- NEVER skip a player once we've dealt damage to them! Kill until HP == 0.
+                        if not hasDealtDamage and (os.clock() - lastDamageAt) >= State.BountyNoDamageTimeout then
                             skippedReason = "Unkillable / PvP Off (No damage for " .. tostring(State.BountyNoDamageTimeout) .. "s)"
                             break
                         end
 
-                        UpdateBountyUI(string.format("Attacking %s | HP: %s / %s | %.0fs", target.DisplayName, FormatNum(tHum.Health), FormatNum(tHum.MaxHealth), os.clock() - fightStart))
-
-                        -- Rotate Skills: Fruit -> Gun -> Sword -> Melee
-                        local bountyCats = {}
-                        if State.BountyUseFruit then table.insert(bountyCats, "Fruit") end
-                        if State.BountyUseGun then table.insert(bountyCats, "Gun") end
-                        if State.BountyUseSword then table.insert(bountyCats, "Sword") end
-                        if State.BountyUseMelee then table.insert(bountyCats, "Melee") end
-
-                        State.BountyCastingSkill = true
-                        for _, cat in ipairs(bountyCats) do
-                            if not State.Running or not State.AutoBounty or State.BountySkipFlag then break end
-                            local okNow, _, humNow, hrpNow = IsTargetValid(target)
-                            if not okNow or not humNow or humNow.Health <= 0 or not hrpNow then break end
-                            if humNow.Health < (lowestHP - 1) then
-                                lowestHP = humNow.Health
-                                lastDamageAt = os.clock()
-                            elseif inStrikeRange and (os.clock() - lastDamageAt) >= State.BountyNoDamageTimeout then
-                                break
-                            end
-
-                            EquipCategory(cat)
-                            task.wait(0.05)
-                            local curChar = LocalPlayer.Character
-                            local heldTool = curChar and curChar:FindFirstChildOfClass("Tool")
-                            if heldTool then
-                                local mp = heldTool:FindFirstChild("MousePos")
-                                if mp and mp:IsA("Vector3Value") then mp.Value = hrpNow.Position end
-                            end
-                            for _, kc in ipairs({ Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F }) do
-                                if not State.Running or not State.AutoBounty or humNow.Health <= 0 then break end
-                                PressKey(kc)
-                                task.wait(0.04)
-                            end
+                        local hpPct = tHum.Health / math.max(tHum.MaxHealth, 1)
+                        if State.CombatKillMode == KillMode1 and hpPct > 0.5 then
+                            -- Mode 1 (> 50% HP): Pure Kill Aura behind target until HP drops to 50%
+                            State.BountyUseKillAuraNow = true
+                            State.BountyCastingSkill = false
+                            UpdateBountyUI(string.format("[KillAura -> 50%%] %s | HP: %s / %s (%.0f%%)", target.DisplayName, FormatNum(tHum.Health), FormatNum(tHum.MaxHealth), hpPct * 100))
                             task.wait(0.08)
+                        else
+                            -- Mode 1 (<= 50% HP): Melee -> Sword -> Gun -> Fruit | Mode 2: Fruit -> Sword -> Gun -> Melee
+                            State.BountyUseKillAuraNow = (State.CombatKillMode == KillMode1)
+                            local bountyCats = {}
+                            if State.CombatKillMode == KillMode1 then
+                                if State.BountyUseMelee then table.insert(bountyCats, "Melee") end
+                                if State.BountyUseSword then table.insert(bountyCats, "Sword") end
+                                if State.BountyUseGun then table.insert(bountyCats, "Gun") end
+                                if State.BountyUseFruit then table.insert(bountyCats, "Fruit") end
+                            else
+                                if State.BountyUseFruit then table.insert(bountyCats, "Fruit") end
+                                if State.BountyUseSword then table.insert(bountyCats, "Sword") end
+                                if State.BountyUseGun then table.insert(bountyCats, "Gun") end
+                                if State.BountyUseMelee then table.insert(bountyCats, "Melee") end
+                            end
+
+                            UpdateBountyUI(string.format("[Auto Skills] %s | HP: %s / %s (%.0f%%)", target.DisplayName, FormatNum(tHum.Health), FormatNum(tHum.MaxHealth), hpPct * 100))
+                            State.BountyCastingSkill = true
+                            CastSkillSequence(target, bountyCats, function()
+                                local okC, _, hC = IsTargetValid(target)
+                                if okC and hC and hC.Health < (prevHP - 0.5) then
+                                    hasDealtDamage = true
+                                    lastDamageAt = os.clock()
+                                    prevHP = hC.Health
+                                end
+                                return not State.Running or not State.AutoBounty or State.BountySkipFlag or not okC or not hC or hC.Health <= 0
+                            end)
+                            State.BountyCastingSkill = false
                         end
-                        State.BountyCastingSkill = false
                     else
                         inStrikeRange = false
+                        State.BountyUseKillAuraNow = false
                         UpdateBountyUI(string.format("Tweening behind %s [%dm]", target.DisplayName, math.floor(dist)))
-                        task.wait(0.12)
+                        task.wait(0.1)
                     end
                 end
 
+                State.BountyUseKillAuraNow = false
                 State.BountyCastingSkill = false
                 if skippedReason and State.AutoBounty then
                     State.BountySkipped[target.UserId] = os.clock() + State.BountySkipCooldown
@@ -2111,6 +2305,8 @@ local function Cleanup()
     State.AutoBounty = false
     State.BountyTarget = nil
     State.BountyCastingSkill = false
+    State.BountyUseKillAuraNow = false
+    State.ManualMode1KillAura = false
     State.KillAuraPlayers = false
     State.KillAuraIncludeMobs = false
     pcall(function() RunService:UnbindFromRenderStep("ZlaixPvP_CameraAimLock") end)
